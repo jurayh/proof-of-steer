@@ -617,10 +617,15 @@ def init_repo(repo, remote="origin"):
     refspec WITH the branch push refspec alongside it (a lone notes
     push refspec makes git push exactly the configured refspecs and
     silently drops the branches, the trap capture-spike Gate A
-    caught), and notes.rewriteRef covering refs/notes/steer so git
-    copies records onto amended and rebased commits where it
-    supports doing so. Returns a summary of what was added and what
-    was already present.
+    caught), and notes.rewriteRef covering refs/notes/steer as a
+    best effort so git copies records onto amended and rebased
+    commits where it supports doing so. The rewrite key is best
+    effort because some environments strip config keys git does
+    not write itself, so a successful write is not proof the entry
+    survived: every wanted entry is re-read after writing, and the
+    result reports which entries persisted and which did not. The
+    amend case does not depend on that key at all: attach copies
+    an orphaned record onto the amended commit itself.
     """
     repo = Path(repo)
     if git(repo, "rev-parse", "--git-dir", check=False).returncode != 0:
@@ -640,9 +645,24 @@ def init_repo(repo, remote="origin"):
         else:
             git(repo, "config", "--add", key, value)
             added.append(f"{key} = {value}")
+    # A config write can be undone after the fact, so re-read every
+    # wanted entry and report what is actually there. The result
+    # never claims setup that is not in place.
+    persisted, not_persisted = [], []
+    for key, value in wanted:
+        entry = f"{key} = {value}"
+        now = git(repo, "config", "--get-all", key,
+                  check=False).stdout.splitlines()
+        if value in now:
+            persisted.append(entry)
+        else:
+            not_persisted.append(entry)
     remotes = git(repo, "remote").stdout.split()
     return {"repo": str(repo), "remote": remote,
             "added": added, "already_present": present,
+            "persisted": persisted, "not_persisted": not_persisted,
+            "rewrite_ref_persisted":
+                f"notes.rewriteRef = {REWRITE_REF}" in persisted,
             "origin_configured": remote in remotes}
 
 
@@ -703,6 +723,75 @@ def write_checkpoint(repo, session_path, session_id=None, state_dir=None):
     return state
 
 
+def _copy_amend_orphan(repo, target_sha, session_hashes):
+    """Copy a record orphaned by an amend onto the amended commit.
+
+    Capture used to rely on git's notes rewrite (notes.rewriteRef,
+    written by capture init) to carry a record onto an amended
+    commit. That config key is dropped by some environments, so a
+    record can be left behind on the rewritten-away commit while
+    the amended commit carries no note at all. This helper owns the
+    copy instead, scoped to the amend case only.
+
+    It fires when the target carries no note and exactly one noted
+    record qualifies as the amend orphan: the record's anchor is the
+    commit it rides on, that commit is not an ancestor of the
+    target, its parent list equals the target's parent list, and at
+    least one of its segments belongs to this session (a matching
+    turn and transcript hash). The record is copied verbatim, so
+    the anchor inside stays stale, and the caller's existing
+    re-anchor path then moves the anchor onto the target. Returns
+    the orphan commit sha, or None when nothing was copied.
+    Rebases are out of scope: a rebase rewrites many commits at
+    once and no single parent match identifies the orphan.
+    """
+    if read_note(repo, target_sha) is not None:
+        return None
+
+    def parents(sha):
+        r = git(repo, "rev-list", "--parents", "-n", "1", sha,
+                check=False)
+        if r.returncode != 0:
+            return None
+        parts = r.stdout.split()
+        return parts[1:] if parts else None
+
+    target_parents = parents(target_sha)
+    if target_parents is None:
+        return None
+    matches = []
+    for sha, rec in load_records(repo).items():
+        if sha == target_sha:
+            continue
+        if not isinstance(rec, dict) or rec.get("_unparseable_note"):
+            continue
+        if rec.get("commit") != sha:
+            continue
+        segments = rec.get("segments")
+        if not isinstance(segments, list) or not segments:
+            continue
+        def _belongs_to_session(s):
+            if not isinstance(s, dict):
+                return False
+            t = s.get("turn")
+            return t in session_hashes \
+                and s.get("transcript_sha256") == session_hashes[t]
+
+        if not any(_belongs_to_session(s) for s in segments):
+            continue
+        if git(repo, "merge-base", "--is-ancestor", sha, target_sha,
+               check=False).returncode == 0:
+            continue
+        if parents(sha) != target_parents:
+            continue
+        matches.append((sha, rec))
+    if len(matches) != 1:
+        return None
+    orphan_sha, rec = matches[0]
+    write_note(repo, target_sha, rec)
+    return orphan_sha
+
+
 def attach_pending(repo, session_path, session_id=None, commit="HEAD",
                    state_dir=None, push=True, remote="origin"):
     """Attach the session's not-yet-recorded segments to a commit.
@@ -723,6 +812,12 @@ def attach_pending(repo, session_path, session_id=None, commit="HEAD",
     state, state_path = load_state(repo, session_id, state_dir)
     analysis = build_segment_records(session_path)
     hashes = {s["idx"]: s["sha256"] for s in analysis["byte_segments"]}
+    # Where the environment drops the notes rewrite config, an amend
+    # leaves the record on the rewritten-away commit and the target
+    # with no note. Own the copy here so the re-anchor path below
+    # still runs, and the copied note counts as recorded for its
+    # turns instead of re-recording them from the transcript.
+    _copy_amend_orphan(repo, commit_sha, hashes)
     # A turn counts as already recorded only when a note in this
     # repo claims it with a matching segment hash AND the note's
     # commit is an ancestor of (or equal to) the target commit. A
@@ -819,7 +914,7 @@ def attach_announcements(result):
     if result.get("reanchored_from"):
         lines.append(f"capture: re-anchored the record that named commit "
                      f"{result['reanchored_from'][:10]} (a history rewrite "
-                     f"had copied the note onto this commit)")
+                     f"had left the record behind on that commit)")
     p = result["push"]
     if p.get("attempted") and p.get("ok"):
         lines.append(f"capture: pushed {NOTES_REFSPEC} to {p['remote']} "
