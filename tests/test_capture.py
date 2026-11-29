@@ -26,12 +26,15 @@ gates are re-run against the shipped code paths here:
           file content, no assistant prose, and no shell commands
           from the session.
 
-Amend behaviour, as observed on git 2.43 and asserted below: with
-the rewrite config capture init writes, amending a commit copies
-the note onto the amended commit, but the record inside still names
-the pre-amend commit (a stale anchor, flagged by verification), the
-old commit keeps its note, and a later attach re-anchors the record
-onto the amended commit.
+Amend behaviour, as asserted below: amending a commit leaves the
+record on the rewritten-away commit and the amended commit with no
+note, because capture no longer trusts git's notes rewrite to copy
+it (some environments strip the rewrite config key). A later attach
+copies the orphan onto the amended commit itself, scoped to the
+amend case by the parent match, and re-anchors the record there.
+A content amend that moves lines out from under the record is
+still flagged by the diff check after re-anchoring, because the
+recorded hunks describe the pre-amend diff.
 
 Run from v1/:  python3 -m unittest discover -s tests -v
 """
@@ -112,20 +115,50 @@ class TestInit(unittest.TestCase):
     def test_init_writes_the_documented_setup_idempotently(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, _origin = make_repo(tmp)
+            refspecs = [
+                "remote.origin.fetch = +refs/notes/steer:refs/notes/steer",
+                "remote.origin.push = refs/heads/*:refs/heads/*",
+                "remote.origin.push = refs/notes/steer:refs/notes/steer",
+            ]
+            rewrite_entry = "notes.rewriteRef = refs/notes/steer"
             first = capture.init_repo(repo)
             self.assertEqual(len(first["added"]), 4)
+            self.assertEqual(sorted(first["added"]),
+                             sorted(refspecs + [rewrite_entry]))
             fetch = git(repo, "config", "--get-all", "remote.origin.fetch").stdout
             push = git(repo, "config", "--get-all", "remote.origin.push").stdout
-            rewrite = git(repo, "config", "--get-all", "notes.rewriteRef").stdout
+            rewrite = git(repo, "config", "--get-all", "notes.rewriteRef",
+                          check=False).stdout
             self.assertIn("+refs/notes/steer:refs/notes/steer", fetch)
             # the spike's trap: the branch refspec is written ALONGSIDE
             # the notes refspec, never the notes refspec alone
             self.assertIn("refs/heads/*:refs/heads/*", push)
             self.assertIn("refs/notes/steer:refs/notes/steer", push)
-            self.assertIn("refs/notes/steer", rewrite)
+            # The rewrite key is best effort: some environments strip
+            # config keys git does not write itself. Init reports
+            # honestly whether the write persisted, and the test
+            # asserts the report matches the config either way,
+            # never assuming the key survived.
+            rewrite_kept = "refs/notes/steer" in rewrite
+            self.assertEqual(first["rewrite_ref_persisted"], rewrite_kept)
+            if rewrite_kept:
+                self.assertIn(rewrite_entry, first["persisted"])
+                self.assertEqual(first["not_persisted"], [])
+            else:
+                self.assertIn(rewrite_entry, first["not_persisted"])
+                self.assertNotIn(rewrite_entry, first["persisted"])
+            # The refspecs persist and are idempotent either way. The
+            # rewrite key is re-attempted on each run when stripped.
             second = capture.init_repo(repo)
-            self.assertEqual(second["added"], [])
-            self.assertEqual(len(second["already_present"]), 4)
+            self.assertEqual(sorted(second["already_present"]),
+                             sorted(refspecs + ([rewrite_entry]
+                                                if rewrite_kept else [])))
+            if rewrite_kept:
+                self.assertEqual(second["added"], [])
+                self.assertEqual(second["not_persisted"], [])
+            else:
+                self.assertEqual(second["added"], [rewrite_entry])
+                self.assertIn(rewrite_entry, second["not_persisted"])
 
 
 class TestCheckpoint(unittest.TestCase):
@@ -422,25 +455,21 @@ class TestAmend(unittest.TestCase):
     def test_record_follows_amend_with_a_stale_anchor_then_reanchors(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, session, old_head = self._repo_with_record(tmp)
-            # message-only amend: the note is copied onto the new
-            # commit by the rewrite config, the record inside still
-            # names the old one, and the old commit keeps its note
+            # message-only amend: the note stays on the rewritten-away
+            # commit and the amended commit carries no note, because
+            # no rewrite config copies it over
             git(repo, "commit", "-q", "--amend", "-m", "session work v2")
             new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
             self.assertNotEqual(new_head, old_head)
-            copied = capture.read_note(repo, new_head)
-            self.assertIsNotNone(copied)
-            self.assertEqual(copied["commit"], old_head)  # stale anchor
+            self.assertIsNone(capture.read_note(repo, new_head))
             self.assertIsNotNone(capture.read_note(repo, old_head))
-            v = capture.verify_records(repo)
-            self.assertTrue(any(c["check"] == "V1-anchor"
-                                and c["status"] == "fail"
-                                and c["commit"] == new_head
-                                for c in v["checks"]))
-            # a later attach re-anchors the copied record
+            # a later attach copies the orphan onto the amended
+            # commit and re-anchors the record there, without
+            # re-recording any turn
             res2 = capture.attach_pending(repo, session, session_id="amend",
                                           push=False)
             self.assertEqual(res2["reanchored_from"], old_head)
+            self.assertEqual(res2["attached_turns"], [])
             self.assertEqual(capture.read_note(repo, new_head)["commit"],
                              new_head)
             v2 = capture.verify_records(repo, session)
@@ -451,8 +480,9 @@ class TestAmend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, session, old_head = self._repo_with_record(tmp)
             # a content amend that moves lines out from under the
-            # record: the note follows, the anchor goes stale, and
-            # after re-anchoring the diff check flags the hunks whose
+            # record: the note stays on the rewritten-away commit,
+            # attach copies it onto the amended commit and re-anchors
+            # it there, and the diff check flags the hunks whose
             # claimed positions no longer exist in the amended diff,
             # because they describe the pre-amend diff. That is the
             # honest outcome, asserted here rather than smoothed over.
@@ -463,7 +493,7 @@ class TestAmend(unittest.TestCase):
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "--amend", "--no-edit")
             new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
-            self.assertIsNotNone(capture.read_note(repo, new_head))
+            self.assertIsNone(capture.read_note(repo, new_head))
             res = capture.attach_pending(repo, session, session_id="amend",
                                          push=False)
             self.assertEqual(res["reanchored_from"], old_head)
@@ -473,6 +503,53 @@ class TestAmend(unittest.TestCase):
                                 and c["commit"] == new_head
                                 for c in v["checks"]))
             self.assertEqual(v["tier"], "not verified")
+
+
+class TestAmendOrphanCopy(unittest.TestCase):
+    def _hashes(self, session):
+        analysis = capture.build_segment_records(session)
+        return {s["idx"]: s["sha256"]
+                for s in analysis["byte_segments"]}
+
+    def test_copy_preserves_the_stale_anchor_then_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, session, old_head = TestAmend()._repo_with_record(tmp)
+            git(repo, "commit", "-q", "--amend", "-m", "session work v2")
+            new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
+            original = capture.read_note(repo, old_head)
+            copied_from = capture._copy_amend_orphan(
+                repo, new_head, self._hashes(session))
+            self.assertEqual(copied_from, old_head)
+            copied = capture.read_note(repo, new_head)
+            self.assertEqual(copied["commit"], old_head)
+            self.assertEqual(copied["segments"], original["segments"])
+            self.assertIsNotNone(capture.read_note(repo, old_head))
+            # once the target carries a note, the helper stands down
+            self.assertIsNone(capture._copy_amend_orphan(
+                repo, new_head, self._hashes(session)))
+
+    def test_no_copy_when_the_record_is_on_an_ancestor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, session, old_head = TestAmend()._repo_with_record(tmp)
+            (repo / "reading_list.py").write_text(
+                (repo / "reading_list.py").read_text(encoding="utf-8")
+                + "# a later line\n", encoding="utf-8")
+            child = commit_all(repo, "later work")
+            self.assertIsNone(capture._copy_amend_orphan(
+                repo, child, self._hashes(session)))
+            self.assertIsNone(capture.read_note(repo, child))
+            self.assertIsNotNone(capture.read_note(repo, old_head))
+
+    def test_no_copy_when_the_parents_do_not_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, session, old_head = TestAmend()._repo_with_record(tmp)
+            git(repo, "checkout", "-q", "--orphan", "side")
+            (repo / "side.txt").write_text("unrelated\n", encoding="utf-8")
+            root = commit_all(repo, "unrelated root")
+            self.assertIsNone(capture._copy_amend_orphan(
+                repo, root, self._hashes(session)))
+            self.assertIsNone(capture.read_note(repo, root))
+            self.assertIsNotNone(capture.read_note(repo, old_head))
 
 
 class TestPushFailureIsNotFatal(unittest.TestCase):
