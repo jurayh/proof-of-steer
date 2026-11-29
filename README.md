@@ -113,7 +113,7 @@ One-time setup per repo:
 proof-of-steer capture init path/to/repo
 ```
 
-That writes the git config that lets the notes travel: a fetch refspec, a push refspec pair that carries the notes alongside the branches (a lone notes push refspec would make `git push` drop the branches, so the pair is always written together), and the notes rewrite config that lets records follow amended and rebased commits where git supports it.
+That writes the git config that lets the notes travel: a fetch refspec, a push refspec pair that carries the notes alongside the branches (a lone notes push refspec would make `git push` drop the branches, so the pair is always written together), and the notes rewrite config, written best effort because some environments strip it. Records still follow an amend where the config does not survive: attach copies a record orphaned by an amend onto the amended commit itself.
 
 From there the Claude Code plugin drives it: a PostToolUse hook accumulates provisional records during the session, and at SessionEnd the attach writes the record onto HEAD and pushes **only** `refs/notes/steer` to the repo's existing origin, announcing the push in its output. A push failure is reported, never fatal, and the init config remains as the fallback transport for your next normal push. To attach by hand at any commit:
 
@@ -203,7 +203,7 @@ One honest break in the analogy, stated plainly. A public key is unforgeable and
 python3 -m unittest discover -s tests
 ```
 
-112 tests, standard library only, covering the seeding behavior, the sentence-share computation, the floor wording on rendered receipts, the Codex adapter, the provider registry and fixture histories, the impact classification, the steering mark boundaries, the hash-commitment round trip, the decision points, op collection outside the message-id dedupe with its completeness fields, and the capture flow: record round trips through a bare remote, tamper flags at both verification tiers, the notes-only partial receipt, and the amend behaviour. The disclosure, shadow, and replay renders are covered too.
+145 tests, standard library only, covering the seeding behavior, the sentence-share computation, the floor wording on rendered receipts, the Codex adapter, the provider registry and fixture histories, the impact classification, the steering mark boundaries, the hash-commitment round trip, the decision points, op collection outside the message-id dedupe with its completeness fields, and the capture flow: record round trips through a bare remote, tamper flags at both verification tiers, the notes-only partial receipt, and the amend behaviour, including the orphan copy on amend and the init persistence report. The disclosure, shadow, and replay renders are covered too.
 
 ## License
 
