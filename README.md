@@ -203,7 +203,7 @@ One honest break in the analogy, stated plainly. A public key is unforgeable and
 python3 -m unittest discover -s tests
 ```
 
-145 tests, standard library only, covering the seeding behavior, the sentence-share computation, the floor wording on rendered receipts, the Codex adapter, the provider registry and fixture histories, the impact classification, the steering mark boundaries, the hash-commitment round trip, the decision points, op collection outside the message-id dedupe with its completeness fields, and the capture flow: record round trips through a bare remote, tamper flags at both verification tiers, the notes-only partial receipt, and the amend behaviour, including the orphan copy on amend and the init persistence report. The disclosure, shadow, and replay renders are covered too.
+146 tests, standard library only, covering the seeding behavior, the sentence-share computation, the floor wording on rendered receipts, the Codex adapter, the provider registry and fixture histories, the impact classification, the steering mark boundaries, the hash-commitment round trip, the decision points, op collection outside the message-id dedupe with its completeness fields, and the capture flow: record round trips through a bare remote, tamper flags at both verification tiers, the notes-only partial receipt, and the amend behaviour, including the orphan copy on amend and the init persistence report. The disclosure, shadow, and replay renders are covered too.
 
 ## License
 
