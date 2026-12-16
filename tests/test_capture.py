@@ -26,15 +26,17 @@ gates are re-run against the shipped code paths here:
           file content, no assistant prose, and no shell commands
           from the session.
 
-Amend behaviour, as asserted below: amending a commit leaves the
-record on the rewritten-away commit and the amended commit with no
-note, because capture no longer trusts git's notes rewrite to copy
-it (some environments strip the rewrite config key). A later attach
-copies the orphan onto the amended commit itself, scoped to the
-amend case by the parent match, and re-anchors the record there.
-A content amend that moves lines out from under the record is
-still flagged by the diff check after re-anchoring, because the
-recorded hunks describe the pre-amend diff.
+Amend behaviour, as asserted below: capture no longer trusts
+git's notes rewrite to carry a record onto an amended commit,
+because some environments strip the rewrite config key. Where
+the config survives, git copies the note itself with a stale
+anchor. Where it does not, the record stays on the
+rewritten-away commit and a later attach copies the orphan onto
+the amended commit itself, scoped to the amend case by the
+parent match. Either way attach re-anchors the record on the
+new head. A content amend that moves lines out from under the
+record is still flagged by the diff check after re-anchoring,
+because the recorded hunks describe the pre-amend diff.
 
 Run from v1/:  python3 -m unittest discover -s tests -v
 """
@@ -455,17 +457,21 @@ class TestAmend(unittest.TestCase):
     def test_record_follows_amend_with_a_stale_anchor_then_reanchors(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, session, old_head = self._repo_with_record(tmp)
-            # message-only amend: the note stays on the rewritten-away
-            # commit and the amended commit carries no note, because
-            # no rewrite config copies it over
+            # message-only amend: where the rewrite config survives,
+            # git copies the note onto the amended commit with a
+            # stale anchor. Where the environment strips the config,
+            # the note stays on the rewritten-away commit and the
+            # amended commit carries no note. Either way the record
+            # is recoverable and the old commit keeps its note.
             git(repo, "commit", "-q", "--amend", "-m", "session work v2")
             new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
             self.assertNotEqual(new_head, old_head)
-            self.assertIsNone(capture.read_note(repo, new_head))
             self.assertIsNotNone(capture.read_note(repo, old_head))
-            # a later attach copies the orphan onto the amended
-            # commit and re-anchors the record there, without
-            # re-recording any turn
+            on_new = capture.read_note(repo, new_head)
+            if on_new is not None:
+                self.assertEqual(on_new["commit"], old_head)
+            # a later attach lands the record on the amended commit
+            # and re-anchors it there, without re-recording any turn
             res2 = capture.attach_pending(repo, session, session_id="amend",
                                           push=False)
             self.assertEqual(res2["reanchored_from"], old_head)
@@ -480,12 +486,13 @@ class TestAmend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, session, old_head = self._repo_with_record(tmp)
             # a content amend that moves lines out from under the
-            # record: the note stays on the rewritten-away commit,
-            # attach copies it onto the amended commit and re-anchors
-            # it there, and the diff check flags the hunks whose
-            # claimed positions no longer exist in the amended diff,
-            # because they describe the pre-amend diff. That is the
-            # honest outcome, asserted here rather than smoothed over.
+            # record: however the record reaches the amended commit,
+            # by git's rewrite where the config survives or by
+            # attach copying the orphan where it does not, the diff
+            # check flags the hunks whose claimed positions no longer
+            # exist in the amended diff, because they describe the
+            # pre-amend diff. That is the honest outcome, asserted
+            # here rather than smoothed over.
             lines = (repo / "reading_list.py").read_text(
                 encoding="utf-8").splitlines()
             (repo / "reading_list.py").write_text(
@@ -493,7 +500,10 @@ class TestAmend(unittest.TestCase):
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "--amend", "--no-edit")
             new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
-            self.assertIsNone(capture.read_note(repo, new_head))
+            self.assertIsNotNone(capture.read_note(repo, old_head))
+            on_new = capture.read_note(repo, new_head)
+            if on_new is not None:
+                self.assertEqual(on_new["commit"], old_head)
             res = capture.attach_pending(repo, session, session_id="amend",
                                          push=False)
             self.assertEqual(res["reanchored_from"], old_head)
@@ -516,6 +526,13 @@ class TestAmendOrphanCopy(unittest.TestCase):
             repo, session, old_head = TestAmend()._repo_with_record(tmp)
             git(repo, "commit", "-q", "--amend", "-m", "session work v2")
             new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
+            # where the rewrite config survives, git has already
+            # copied the note onto the amended commit. Remove it so
+            # the helper is exercised in the stripped state on any
+            # machine.
+            git(repo, "notes", "--ref", capture.NOTES_REF, "remove",
+                new_head, check=False)
+            self.assertIsNone(capture.read_note(repo, new_head))
             original = capture.read_note(repo, old_head)
             copied_from = capture._copy_amend_orphan(
                 repo, new_head, self._hashes(session))
@@ -527,6 +544,30 @@ class TestAmendOrphanCopy(unittest.TestCase):
             # once the target carries a note, the helper stands down
             self.assertIsNone(capture._copy_amend_orphan(
                 repo, new_head, self._hashes(session)))
+
+    def test_attach_reanchors_when_git_copied_the_note(self):
+        # the kept-environment branch, simulated so it runs on any
+        # machine: git's rewrite has already copied the note onto
+        # the amended commit with a stale anchor, and attach
+        # re-anchors it there without re-recording any turn
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, session, old_head = TestAmend()._repo_with_record(tmp)
+            git(repo, "commit", "-q", "--amend", "-m", "session work v2")
+            new_head = git(repo, "rev-parse", "HEAD").stdout.strip()
+            if capture.read_note(repo, new_head) is None:
+                capture.write_note(repo, new_head,
+                                   capture.read_note(repo, old_head))
+            self.assertEqual(capture.read_note(repo, new_head)["commit"],
+                             old_head)
+            res = capture.attach_pending(repo, session, session_id="amend",
+                                         push=False)
+            self.assertEqual(res["reanchored_from"], old_head)
+            self.assertEqual(res["attached_turns"], [])
+            self.assertEqual(capture.read_note(repo, new_head)["commit"],
+                             new_head)
+            v = capture.verify_records(repo, session)
+            self.assertEqual(v["failed"], 0)
+            self.assertEqual(v["tier"], "verified against the transcript")
 
     def test_no_copy_when_the_record_is_on_an_ancestor(self):
         with tempfile.TemporaryDirectory() as tmp:
